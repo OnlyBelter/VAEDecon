@@ -4,6 +4,7 @@ import anndata
 import copy
 import importlib
 import importlib.util
+import json
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -477,6 +478,29 @@ def test_stage_one_handoff_to_reconstruction(tmp_path, monkeypatch):
         expected = {f"{row.source}::{row.sample_id}" for row in manifest.itertuples() if row.split == split}
         assert sample_ids == expected
     assert (tmp_path / "resume" / "final_model" / "checkpoint_paths.json").is_file()
+
+    stage_dir = root / "stage_cell_prop_predictor_pretrain"
+    fingerprint = json.loads((stage_dir / "model_kind.json").read_text())["bulk_cache_fingerprint"]
+    cache = tmp_path / "processed_training_sets" / f"bulk_only_{fingerprint}"
+    original = np.load(cache / "data.npy").copy()
+    cache.rename(cache.with_name(cache.name + "_preserved"))
+    cache.mkdir()
+    (cache / "metadata.json").write_text("incomplete", encoding="utf-8")
+    resume_config.training.naming_postfix = "resume_rebuilt"
+    resume_config.model.model_dir = ""
+    observed_splits.clear()
+    VAEDeconTrainer(resume_config).train()
+    recovered = list(cache.parent.glob(f"{cache.name}_recovered_*"))
+    assert len(recovered) == 1
+    np.testing.assert_array_equal(np.load(recovered[0] / "data.npy"), original)
+    assert (cache / "metadata.json").read_text(encoding="utf-8") == "incomplete"
+    for split, sample_ids in observed_splits.items():
+        expected = {f"{row.source}::{row.sample_id}" for row in manifest.itertuples() if row.split == split}
+        assert sample_ids == expected
+    assert (tmp_path / "resume_rebuilt" / "final_model" / "checkpoint_paths.json").is_file()
+    cache.rename(cache.with_name(cache.name + "_partial"))
+    cache.with_name(cache.name + "_preserved").rename(cache)
+
     failure_config.training.naming_postfix = "later_failure"
     failing_trainer = VAEDeconTrainer(failure_config)
 

@@ -297,6 +297,33 @@ def test_bulk_checkpoint_fingerprint_rejects_changed_source(tmp_path):
         BulkOnlyDataset(config, expected_fingerprint=dataset.fingerprint)
 
 
+def test_missing_stage_one_cache_is_rebuilt_and_reused(tmp_path, monkeypatch):
+    path = tmp_path / "bulk.h5ad"
+    _write_bulk(path, pd.DataFrame({"cell": [1.0, 1.0]}, index=["s1", "s2"]), ["g1", "g2"])
+    config = _config({"bulk": path})
+    config.data_dir = tmp_path
+    config.remove_low_var_genes = False
+    original = BulkOnlyDataset(config)
+    original_data = original.data.copy()
+    fingerprint = original.fingerprint
+    cache = original.processed_data_dir
+    cache.rename(cache.with_name(cache.name + "_preserved"))
+
+    recovered = BulkOnlyDataset(config, expected_fingerprint=fingerprint, rebuild_missing=True)
+    np.testing.assert_array_equal(recovered.data, original_data)
+    assert recovered.sample_ids == original.sample_ids
+    assert recovered.gene_list == original.gene_list
+    assert recovered.processed_data_dir != cache
+
+    def fail_if_rebuilt(*args, **kwargs):
+        raise AssertionError("A complete recovered cache must be reused")
+
+    monkeypatch.setattr(BulkOnlyDataset, "_filter_genes", fail_if_rebuilt)
+    reused = BulkOnlyDataset(config, expected_fingerprint=fingerprint, rebuild_missing=True)
+    assert reused.processed_data_dir == recovered.processed_data_dir
+    np.testing.assert_array_equal(reused.data, original_data)
+
+
 def test_linear_tpm_variance_threshold_uses_sample_variance(tmp_path):
     path = tmp_path / "bulk.h5ad"
     tpm = np.array([[1, 3, 999996], [3, 2, 999995],

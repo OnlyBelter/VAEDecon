@@ -286,6 +286,35 @@ def _restore_bulk_split(dataset, stage_dir: Path, trainer_config: TrainingConfig
     return Subset(dataset, train), Subset(dataset, val)
 
 
+def _validate_stage_one_bulk(bulk, stage_dir: Path) -> None:
+    """Verify rebuilt or cached features against the saved predictor artifacts."""
+    genes = (stage_dir / "input_gene_list.txt").read_text(encoding="utf-8").splitlines()
+    cell_types = (stage_dir / "cell_type_list.txt").read_text(encoding="utf-8").splitlines()
+    if bulk.gene_list != genes or bulk.cell_types != cell_types:
+        raise ValueError("Stage-one checkpoint gene or cell-type order does not match its bulk inputs")
+
+    manifest = pd.read_csv(stage_dir / "split_manifest.csv", dtype=str)
+    if not {"source", "sample_id", "split"}.issubset(manifest.columns):
+        raise ValueError("Stage-one split manifest is missing required columns")
+    if manifest[["source", "sample_id", "split"]].isna().any().any():
+        raise ValueError("Stage-one split manifest contains missing values")
+    ids = (manifest["source"] + "::" + manifest["sample_id"]).tolist()
+    if len(ids) != len(set(ids)) or set(manifest["split"]) - {"train", "validation"}:
+        raise ValueError("Stage-one split manifest has duplicate or invalid assignments")
+    if set(ids) != set(bulk.sample_ids):
+        raise ValueError("Stage-one split manifest does not match rebuilt bulk sample identities")
+
+    excluded = pd.read_csv(stage_dir / "excluded_samples.csv", dtype=str)
+    columns = ["source", "sample_id", "reason"]
+    if not set(columns).issubset(excluded.columns) or excluded[columns].isna().any().any():
+        raise ValueError("Stage-one exclusions are missing required values")
+    saved = sorted(map(tuple, excluded[columns].itertuples(index=False, name=None)))
+    actual = sorted(tuple(str(row[key]) for key in columns) for row in bulk.exclusions)
+    if saved != actual:
+        raise ValueError("Stage-one exclusions do not match rebuilt bulk inputs")
+    bulk.validate_source_identity()
+
+
 def _cuda_usable() -> bool:
     if not torch.cuda.is_available():
         return False
@@ -2074,12 +2103,11 @@ class VAEDeconTrainer:
                 )
                 bulk_config = self.config.data.model_copy(deep=True, update={"force_reprocess": False})
                 bulk = BulkOnlyDataset(
-                    bulk_config, self.config.model, expected_fingerprint=fingerprint
+                    bulk_config, self.config.model, expected_fingerprint=fingerprint,
+                    rebuild_missing=True,
                 )
                 self._staged_tpm_contract = True
-                saved_genes = (stage_dir / "input_gene_list.txt").read_text(encoding="utf-8").splitlines()
-                if bulk.gene_list != saved_genes or bulk.cell_types != saved_types:
-                    raise ValueError("Stage-one checkpoint gene or cell-type order does not match its bulk inputs")
+                _validate_stage_one_bulk(bulk, stage_dir)
                 if bulk.cell_types != bulk.source_cell_types:
                     raise ValueError(
                         "Reconstruction currently requires ungrouped stage-one cell types "

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import uuid
 from pathlib import Path
 
 import anndata
@@ -21,7 +22,10 @@ logger = logging.getLogger(__name__)
 class BulkOnlyDataset(Dataset):
     """Preprocess bulk H5ADs without reading SCT inputs or constructing targets."""
 
-    def __init__(self, config, model_config=None, preserve_existing=None, expected_fingerprint=None):
+    def __init__(
+        self, config, model_config=None, preserve_existing=None,
+        expected_fingerprint=None, rebuild_missing=False,
+    ):
         self.config = config
         inspected = inspect_bulk_sources(config)
         self.cell_types = list(inspected.cell_types)
@@ -100,7 +104,25 @@ class BulkOnlyDataset(Dataset):
         metadata_path = self.processed_data_dir / "metadata.json"
         data_path = self.processed_data_dir / "data.npy"
         if expected_fingerprint is not None and not (metadata_path.is_file() and data_path.is_file()):
-            raise ValueError("The saved stage-one bulk feature cache is missing; retrain stage one")
+            if not rebuild_missing:
+                raise ValueError("The saved stage-one bulk feature cache is missing; retrain stage one")
+            root = self.processed_data_dir.parent
+            candidates = sorted(root.glob(f"bulk_only_{fingerprint}_recovered_*"))
+            reusable = [
+                path for path in candidates
+                if (path / "metadata.json").is_file() and (path / "data.npy").is_file()
+            ]
+            if reusable:
+                self.processed_data_dir = reusable[-1]
+                logger.info("Reusing recovered stage-one bulk cache: %s", self.processed_data_dir)
+            else:
+                self.processed_data_dir = root / f"bulk_only_{fingerprint}_recovered_{uuid.uuid4().hex}"
+                logger.warning(
+                    "Stage-one bulk cache is missing or incomplete; rebuilding it from matching inputs at %s",
+                    self.processed_data_dir,
+                )
+            metadata_path = self.processed_data_dir / "metadata.json"
+            data_path = self.processed_data_dir / "data.npy"
         if metadata_path.is_file() and data_path.is_file() and not config.force_reprocess:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.gene_list = metadata["gene_list"]

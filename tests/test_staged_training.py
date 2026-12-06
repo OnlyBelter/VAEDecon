@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -10,8 +11,41 @@ from vaedecon.data import GEPDataset
 import vaedecon.workflow.inference as inference_workflow
 from vaedecon.workflow.train import (
     VAEDeconTrainer, _preflight_training_outputs, _preserve_existing_outputs,
-    _should_reuse_staged_test_results, _split_staged_dataset, train_vaedecon,
+    _should_reuse_staged_test_results, _split_staged_dataset, _validate_stage_one_bulk,
+    train_vaedecon,
 )
+
+
+@pytest.mark.parametrize("mismatch", ["genes", "cell_types", "samples", "exclusions"])
+def test_stage_one_bulk_validation_rejects_mismatches(tmp_path, mismatch):
+    (tmp_path / "input_gene_list.txt").write_text("g1\ng2\n", encoding="utf-8")
+    (tmp_path / "cell_type_list.txt").write_text("A\nB\n", encoding="utf-8")
+    pd.DataFrame(
+        [["set1", "s1", "train"], ["set1", "s2", "validation"]],
+        columns=["source", "sample_id", "split"],
+    ).to_csv(tmp_path / "split_manifest.csv", index=False)
+    pd.DataFrame(
+        [["set1", "set1::excluded", "zero_label"]],
+        columns=["source", "sample_id", "reason"],
+    ).to_csv(tmp_path / "excluded_samples.csv", index=False)
+    bulk = SimpleNamespace(
+        gene_list=["g1", "g2"],
+        cell_types=["A", "B"],
+        sample_ids=["set1::s1", "set1::s2"],
+        exclusions=[{"source": "set1", "sample_id": "set1::excluded", "reason": "zero_label"}],
+        validate_source_identity=lambda: None,
+    )
+    _validate_stage_one_bulk(bulk, tmp_path)
+    if mismatch == "genes":
+        bulk.gene_list.reverse()
+    elif mismatch == "cell_types":
+        bulk.cell_types.reverse()
+    elif mismatch == "samples":
+        bulk.sample_ids.pop()
+    else:
+        bulk.exclusions[0]["reason"] = "zero_common_expression"
+    with pytest.raises(ValueError, match="Stage-one"):
+        _validate_stage_one_bulk(bulk, tmp_path)
 
 
 def test_staged_split_is_reproducible_independently_of_global_rng():

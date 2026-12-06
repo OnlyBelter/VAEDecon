@@ -100,6 +100,14 @@ stage-one caches also include source file sizes and modification times.
 Neither is a full content hash. If you replace a file in place without
 changing its identity metadata, `force_reprocess: false` can reuse old data.
 Set `force_reprocess: true` to rebuild that cache.
+
+When reusing a stage-one predictor for reconstruction, VAEDecon rebuilds a
+missing or incomplete bulk-only cache in a separate directory if the configured
+sources and preprocessing fingerprint match the saved predictor. It checks
+the saved gene order, cell types, sample split, and exclusions before starting
+reconstruction. A source or configuration mismatch stops the run. The source
+fingerprint uses file metadata, not a full content hash.
+
 Training asks for confirmation before replacing a forced or incomplete cache
 and preserves the old cache in a `previous_outputs_*` directory. A
 noninteractive run requires `--overwrite-outputs` or
