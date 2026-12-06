@@ -72,7 +72,8 @@ class ReadH5AD(object):
                var_names: Optional[List[str]] = None,
                result_file_path: Optional[Union[str, Path]] = None,
                convert_to_tpm: bool = False,  # Note: This implies input is log-transformed
-               scaling_by_sample: bool = False) -> pd.DataFrame:
+               scaling_by_sample: bool = False,
+               round_decimals: Optional[int] = 4) -> pd.DataFrame:
         """
         Extracts data for specified observations (samples/cells), performs optional
         transformations, and returns a Pandas DataFrame (samples by genes).
@@ -198,7 +199,9 @@ class ReadH5AD(object):
             data=x_data,
             index=adata_slice.obs_names.to_list(),  # Use obs_names from the slice
             columns=adata_slice.var_names.to_list()  # Use var_names from the slice (or original if not subsetting vars)
-        ).round(4)
+        )
+        if round_decimals is not None:
+            df = df.round(round_decimals)
 
         if result_file_path is not None:
             save_path = Path(result_file_path)

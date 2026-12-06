@@ -19,7 +19,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Subset, random_split
 from ..data import GEPDataset
-from ..data.datasets import _read_source_gene_names
+from ..data.datasets import SCT_TARGET_SCALE_VERSION, _read_source_gene_names
 from ..data.bulk_dataset import BulkAlignedDataset, BulkOnlyDataset
 from ..data.bulk_sources import resolve_bulk_source_paths
 from ..models.cell_prop_only import CellPropOnlyModel
@@ -759,8 +759,8 @@ class VAEDeconTrainer:
         model_dir = Path(self.config.model.model_dir)
         scaling_factor = self.config.data.scaling_factor
         if self.config.data.scaling_by_constant:
-            return model_dir / f"training_sct_per_sample_residual_variance_log2p1_scaled_by_{scaling_factor}.csv"
-        return model_dir / "training_sct_per_sample_residual_variance_log2p1.csv"
+            return model_dir / f"training_sct_per_sample_residual_variance_{SCT_TARGET_SCALE_VERSION}_scaled_by_{scaling_factor}.csv"
+        return model_dir / f"training_sct_per_sample_residual_variance_{SCT_TARGET_SCALE_VERSION}.csv"
 
     def _prepare_and_save_training_sct_cross_sample_gene_var(self) -> Optional[Path]:
         """Compute and save SCT cross-sample gene variance CSV if the new loss is enabled."""
@@ -1096,6 +1096,8 @@ class VAEDeconTrainer:
                 getattr(self.config.data, "training_sct_gep_cell_prop_threshold", 0.0) or 0.0
             ),
         }
+        if training_targets_payload:
+            payload["sct_target_scale"] = SCT_TARGET_SCALE_VERSION
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:16]
 
@@ -1794,6 +1796,20 @@ class VAEDeconTrainer:
                         f"Staged training init checkpoint for stage {stage_cfg.name!r} does not exist: "
                         f"{init_checkpoint_path}"
                     )
+                if (
+                    direct_predecessor != "cell_prop_predictor_pretrain"
+                    and _stages_require_matched_targets(
+                        base_model_config, trainer_config, run_stage_names
+                    )
+                ):
+                    marker = init_checkpoint_path.parent / "sct_target_scale.json"
+                    if not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")).get(
+                        "scale"
+                    ) != SCT_TARGET_SCALE_VERSION:
+                        raise ValueError(
+                            "Reconstruction checkpoint has no matching SCT target scale. "
+                            "Start a new reconstruction stage with corrected targets."
+                        )
                 logger.info(
                     "Loading staged-training init checkpoint for %s from %s",
                     stage_cfg.name,
@@ -1855,6 +1871,16 @@ class VAEDeconTrainer:
                 stage_name=stage_cfg.name,
             )
             stage_trainer.train()
+            if (
+                stage_cfg.name != "cell_prop_predictor_pretrain"
+                and _stages_require_matched_targets(
+                    base_model_config, trainer_config, run_stage_names
+                )
+            ):
+                (stage_dir / "sct_target_scale.json").write_text(
+                    json.dumps({"scale": SCT_TARGET_SCALE_VERSION}) + "\n",
+                    encoding="utf-8",
+                )
             self._plot_stage_training_history(
                 stage_name=stage_cfg.name,
                 stage_dir=stage_dir,

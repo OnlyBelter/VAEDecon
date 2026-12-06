@@ -1,6 +1,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import hashlib
 import json
 import shutil
 import time
@@ -33,6 +34,7 @@ _LARGE_DATASET_DIRECT_PREPROCESSING_THRESHOLD = 12
 _LARGE_SCT_TARGET_SAMPLE_THRESHOLD = 500_000
 _SCT_TARGET_MAX_BLOCK_BYTES = 32 * 1024 * 1024
 _SCT_TARGET_PROGRESS_LOG_INTERVAL_SECONDS = 60.0
+SCT_TARGET_SCALE_VERSION = "model-genes-cpm-log2-v1"
 
 
 class DatasetOutput(OrderedDict):
@@ -199,6 +201,29 @@ def _reindex_expression_to_gene_list(exp_df: pd.DataFrame, target_gene_list: Seq
     return exp_df.reindex(columns=list(target_gene_list), fill_value=0.0)
 
 
+def _normalize_matched_sct_geps(exp_df: pd.DataFrame, source: Path) -> pd.DataFrame:
+    """Normalize selected log-expression genes per SCT profile without modifying the raw cache."""
+    if exp_df.empty:
+        return exp_df.copy()
+    result = np.empty(exp_df.shape, dtype=np.float32)
+    for start in range(0, len(exp_df), 1024):
+        stop = min(start + 1024, len(exp_df))
+        values = exp_df.iloc[start:stop].to_numpy(dtype=np.float64)
+        invalid = (~np.isfinite(values) | (values < 0)).any(axis=1)
+        with np.errstate(over="ignore", invalid="ignore"):
+            linear = np.expm1(values * np.log(2.0))
+        totals = linear.sum(axis=1)
+        invalid |= ~np.isfinite(totals) | (totals <= 0)
+        if invalid.any():
+            ids = exp_df.index[start:stop][invalid].tolist()[:5]
+            raise ValueError(
+                f"Invalid or zero selected-gene SCT expression in {source}; "
+                f"affected SCT profiles: {ids}"
+            )
+        result[start:stop] = np.log2(1.0 + linear * (1e6 / totals[:, None]))
+    return pd.DataFrame(result, index=exp_df.index, columns=exp_df.columns)
+
+
 def _load_bulk_sample_ids_from_file(file_path: Union[str, Path]) -> list[str]:
     """Load bulk sample IDs from a training expression file without full preprocessing."""
     path = Path(file_path)
@@ -233,9 +258,14 @@ def _load_cached_aligned_sct_geps(
     if not selected_cell_ids:
         return pd.DataFrame(columns=target_gene_list)
 
-    cache_fp = Path(sct_query_cache_file_path) if sct_query_cache_file_path else Path(
+    source_stat = sct_gep_fp.stat()
+    cache_identity = [str(sct_gep_fp.resolve()), source_stat.st_size, source_stat.st_mtime_ns,
+                      target_gene_list, "unrounded-v1"]
+    gene_key = hashlib.sha256(json.dumps(cache_identity).encode("utf-8")).hexdigest()[:16]
+    cache_base = Path(sct_query_cache_file_path) if sct_query_cache_file_path else Path(
         str(sct_gep_fp) + ".query_cache.pkl"
     )
+    cache_fp = cache_base.with_name(f"{cache_base.name}.{gene_key}.pkl")
 
     cached_df = pd.DataFrame()
     if cache_sct_query_results and cache_fp.exists():
@@ -245,6 +275,7 @@ def _load_cached_aligned_sct_geps(
                 isinstance(cache_obj, dict)
                 and cache_obj.get("source_path") == str(sct_gep_fp)
                 and cache_obj.get("source_mtime_ns") == sct_gep_fp.stat().st_mtime_ns
+                and cache_obj.get("gene_list") == target_gene_list
                 and isinstance(cache_obj.get("df"), pd.DataFrame)
             ):
                 cached_df = cache_obj["df"]
@@ -259,6 +290,7 @@ def _load_cached_aligned_sct_geps(
             fetched_df = sct_loader.get_df(
                 obs_names=missing_ids,
                 var_names=target_gene_list,
+                round_decimals=None,
             )
         finally:
             sct_loader.close()
@@ -273,6 +305,7 @@ def _load_cached_aligned_sct_geps(
                         {
                             "source_path": str(sct_gep_fp),
                             "source_mtime_ns": sct_gep_fp.stat().st_mtime_ns,
+                            "gene_list": target_gene_list,
                             "df": cached_df,
                         },
                         cache_fp,
@@ -290,6 +323,7 @@ def _load_cached_aligned_sct_geps(
             sct_geps_df_raw = sct_loader.get_df(
                 obs_names=present_ids,
                 var_names=target_gene_list,
+                round_decimals=None,
             )
         finally:
             sct_loader.close()
@@ -297,7 +331,8 @@ def _load_cached_aligned_sct_geps(
     if sct_geps_df_raw.empty:
         return pd.DataFrame(columns=target_gene_list)
 
-    return _reindex_expression_to_gene_list(sct_geps_df_raw, target_gene_list)
+    aligned = _reindex_expression_to_gene_list(sct_geps_df_raw, target_gene_list)
+    return _normalize_matched_sct_geps(aligned, sct_gep_fp)
 
 
 def _filter_sample2cell_mapping(
@@ -840,6 +875,7 @@ class GEPCacheManager:
         cell_types: Sequence[str],
         scaling_value: float,
         apply_scaling: bool,
+        sct_target_scale: Optional[str] = None,
     ) -> None:
         """Save text metadata + JSON metadata."""
         self.save_list_txt(gene_list, self.gene_list_path)
@@ -853,6 +889,7 @@ class GEPCacheManager:
             "scaling_value": scaling_value,
             "apply_scaling": apply_scaling,
             "compress": self.compress,
+            "sct_target_scale": sct_target_scale,
         }
         with open(self.metadata_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
@@ -1619,6 +1656,14 @@ class GEPDataset(Dataset):
         else:
             has_cache = self.cache.has_required_cache()
 
+            if has_cache and config.training_target_sets and (
+                self.cache.load_metadata().get("sct_target_scale")
+                != SCT_TARGET_SCALE_VERSION
+            ):
+                raise ValueError(
+                    "Existing matched SCT target cache uses an unknown or obsolete scale. "
+                    "Preserve it and use a new processed data directory."
+                )
             # Try cache first unless force_reprocess=True
             if (not config.force_reprocess) and has_cache:
                 if self._load_from_cache_metadata():
@@ -1662,6 +1707,8 @@ class GEPDataset(Dataset):
             "gene_list": self.gene_list,
             "cell_types": self.cell_types,
         }
+        if self.config.training_target_sets:
+            expected["sct_target_scale"] = SCT_TARGET_SCALE_VERSION
         if marker.is_file() and not self.config.force_reprocess:
             if json.loads(marker.read_text(encoding="utf-8")) != expected:
                 raise ValueError("Staged reconstruction cache metadata does not match bulk inputs")
@@ -1919,6 +1966,7 @@ class GEPDataset(Dataset):
             cell_types=cell_types,
             scaling_value=float(self.scaling_value),
             apply_scaling=self.apply_scaling,
+            sct_target_scale=SCT_TARGET_SCALE_VERSION if self.config.training_target_sets else None,
         )
         if large_sct_target_build:
             log_message(

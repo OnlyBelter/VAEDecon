@@ -147,6 +147,20 @@ def _selected_sc_gep_cache_complete(
             return False
     return True
 
+
+def _require_fresh_sct_evaluation(sc_gep_result_dir: Path) -> None:
+    for pattern in (
+        "selected_*_samples2sct_ids.csv",
+        "sct_gep_*_from_*_bulksamples.csv",
+        "recon_sct_gep_*_from_*_bulksamples.csv",
+    ):
+        if next(sc_gep_result_dir.glob(pattern), None) is not None:
+            raise FileExistsError(
+                f"SCT evaluation artifacts already exist in {sc_gep_result_dir}. "
+                "Preserve them and use a fresh evaluation output directory."
+            )
+
+
 def _cuda_usable() -> bool:
     if not torch.cuda.is_available():
         return False
@@ -707,6 +721,15 @@ class VAEDeconPredictor:
             Prediction results in a dictionary
         """
 
+        if (
+            self.config.evaluation.plot_single_cell_gep
+            and (sample2cell_id_file_path or self.config.data.test_set_sample2cell_id_file_path)
+            and (sct_gep_file_path or self.config.data.sct_gep_file_path)
+        ):
+            root = Path(output_dir) if output_dir is not None else Path(self.model_dir).parent / "test_results"
+            _require_fresh_sct_evaluation(
+                root / _infer_result_set_name(data_file_path) / "gep" / "sc_gep"
+            )
         results = self.predict(
             data_file_path=data_file_path,
             output_dir=output_dir,
@@ -883,6 +906,7 @@ class VAEDeconPredictor:
             sc_gep_result_dir = os.path.join(gep_result_dir, "sc_gep")
             check_dir(Path(sc_gep_result_dir))
 
+            _require_fresh_sct_evaluation(Path(sc_gep_result_dir))
             selected_sample2cell_id_fp = os.path.join(
                 sc_gep_result_dir,
                 f"selected_{self.config.evaluation.n_samples}_samples2sct_ids.csv"

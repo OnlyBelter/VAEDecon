@@ -147,6 +147,18 @@ Each named entry can include:
 This section is especially relevant when you enable matched sctGEP
 supervision losses.
 
+Matched SCT profiles are restricted to the model's ordered genes, normalized
+to one million in linear expression space, and transformed to `log2(x + 1)`.
+Training applies the configured constant scaling afterward. SCT evaluation
+uses the same gene-subset normalization without constant scaling. The existing
+mean-centered residual supervision remains in place before final decoder
+normalization.
+
+The corrected SCT target scale requires a new target cache and a new
+reconstruction training run. Existing checkpoints remain usable for evaluation,
+but use a fresh evaluation output directory so old SCT artifacts are not
+reused or overwritten.
+
 For `cell_prop_predictor_pretrain`, only `training_set_file_path` is required.
 The stage ignores mapping and SCT paths until reconstruction begins. When
 `simu_bulk_file_path` is also set, it must specify the same bulk files.

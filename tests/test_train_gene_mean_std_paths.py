@@ -282,7 +282,8 @@ def test_trainer_per_sample_residual_var_output_path_naming(tmp_path: Path):
     )
     trainer = VAEDeconTrainer(config=config)
     assert trainer._build_training_sct_per_sample_residual_var_output_path() == (
-        tmp_path / "final_model" / "training_sct_per_sample_residual_variance_log2p1_scaled_by_20.0.csv"
+        tmp_path / "final_model" /
+        "training_sct_per_sample_residual_variance_model-genes-cpm-log2-v1_scaled_by_20.0.csv"
     )
 
 

@@ -68,6 +68,82 @@ def test_build_matched_sct_gep_training_targets_returns_dense_tensor(tmp_path: P
     np.testing.assert_allclose(result["true_sct_gep"][1, :, 0], aligned.loc["cell_c", :].to_numpy(dtype=np.float32))
 
 
+def test_matched_sct_normalizes_after_gene_selection_and_keeps_raw_query_cache(tmp_path):
+    sct_path = tmp_path / "sct.h5ad"
+    _write_h5ad(
+        sct_path,
+        x=np.log2(np.array([[11.0, 31.0, 961.0]], dtype=np.float32)),
+        obs_names=["cell_a"],
+        var_names=["g1", "g2", "extra"],
+        obs=pd.DataFrame(index=["cell_a"]),
+    )
+    mapping_path = tmp_path / "mapping.csv"
+    pd.DataFrame(
+        {"cell_type": ["CT1"], "selected_cell_id": ["cell_a"]}, index=["sample_1"]
+    ).to_csv(mapping_path)
+    kwargs = dict(
+        sct_gep_dataset_file_path=sct_path,
+        sample2cell_id_file_path=mapping_path,
+        bulk_sample_ids=["sample_1"],
+        cell_types=["CT1"],
+    )
+    result = build_matched_sct_gep_training_targets(target_gene_list=["g2", "g1"], **kwargs)
+    expected = np.log2(np.array([750001.0, 250001.0]))
+    np.testing.assert_allclose(result["true_sct_gep"][0, :, 0], expected, rtol=1e-6)
+    second = build_matched_sct_gep_training_targets(target_gene_list=["extra", "g1"], **kwargs)
+    linear = np.exp2(second["true_sct_gep"][0, :, 0].astype(float)) - 1
+    np.testing.assert_allclose(linear / linear.sum(), [960 / 970, 10 / 970], rtol=1e-5)
+    caches = list(tmp_path.glob("sct.h5ad.query_cache.pkl.*.pkl"))
+    assert len(caches) == 2
+    for cache in caches:
+        raw = pd.read_pickle(cache)
+        assert float(raw["df"].max().max()) < 10
+
+
+def test_evaluation_and_training_share_selected_gene_scale(tmp_path):
+    sct_path = tmp_path / "sct.h5ad"
+    _write_h5ad(
+        sct_path,
+        x=np.log2(np.array([[11.0, 31.0, 961.0]], dtype=np.float32)),
+        obs_names=["cell_a"],
+        var_names=["g1", "g2", "extra"],
+        obs=pd.DataFrame(index=["cell_a"]),
+    )
+    mapping_path = tmp_path / "mapping.csv"
+    pd.DataFrame(
+        {"cell_type": ["CT1"], "selected_cell_id": ["cell_a"]}, index=["sample_1"]
+    ).to_csv(mapping_path)
+    dataset = SimpleNamespace(
+        get_sample_ids=lambda: ["sample_1"], get_gene_list=lambda: ["g1", "g2"]
+    )
+    train = build_matched_sct_gep_training_targets(
+        sct_gep_dataset_file_path=sct_path,
+        sample2cell_id_file_path=mapping_path,
+        bulk_sample_ids=["sample_1"],
+        target_gene_list=["g1", "g2"],
+        cell_types=["CT1"],
+    )
+    datasets_module.find_sct_gep_of_bulk_sample(
+        sct_gep_dataset_file_path=sct_path,
+        sample2cell_id_file_path=mapping_path,
+        bulk_dataset=dataset,
+        cell_types=["CT1"],
+        result_dir=tmp_path,
+        n_samples=1,
+    )
+    truth = pd.read_csv(tmp_path / "sct_gep_CT1_from_1_bulksamples.csv", index_col=0)
+    np.testing.assert_allclose(
+        truth["cell_a"], train["true_sct_gep"][0, :, 0], atol=5e-5
+    )
+
+
+@pytest.mark.parametrize("values", [[0.0, 0.0], [1.0, np.nan], [1.0, -1.0]])
+def test_matched_sct_rejects_invalid_or_empty_selected_profile(tmp_path, values):
+    frame = pd.DataFrame([values], index=["cell_a"], columns=["g1", "g2"])
+    with pytest.raises(ValueError, match="cell_a"):
+        datasets_module._normalize_matched_sct_geps(frame, tmp_path / "sct.h5ad")
+
+
 def test_write_true_sct_gep_targets_into_uses_preindexed_rows_and_reports_count():
     aligned_sct_geps_df = pd.DataFrame(
         [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
@@ -969,7 +1045,9 @@ def test_gepdataset_scales_true_sct_gep_targets_for_cache(
 
     np.testing.assert_allclose(dataset.true_sct_gep, aligned / 2.0, rtol=1e-6, atol=1e-6)
     if use_large_path:
-        query_cache = pd.read_pickle(Path(str(ref_sct_path) + ".query_cache.pkl"))
+        cache_files = list(tmp_path.glob("ref_sct.h5ad.query_cache.pkl.*.pkl"))
+        assert len(cache_files) == 1
+        query_cache = pd.read_pickle(cache_files[0])
         np.testing.assert_array_equal(
             query_cache["df"].loc["cell_a"].to_numpy(dtype=np.float32),
             np.array([1.0, 2.0], dtype=np.float32),

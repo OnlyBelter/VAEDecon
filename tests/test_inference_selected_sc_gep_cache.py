@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from vaedecon.workflow.inference import _selected_sc_gep_cache_complete
+import pytest
+
+from vaedecon.workflow.inference import _require_fresh_sct_evaluation, _selected_sc_gep_cache_complete
 
 
 def test_selected_sc_gep_cache_complete_requires_manifest_and_all_cell_type_files(tmp_path: Path):
@@ -31,3 +33,12 @@ def test_selected_sc_gep_cache_complete_requires_manifest_and_all_cell_type_file
         n_samples=n_samples,
         selected_sample2cell_id_file_path=selected_fp,
     )
+
+
+def test_fresh_sct_evaluation_preserves_existing_artifacts(tmp_path: Path):
+    _require_fresh_sct_evaluation(tmp_path / "missing")
+    old = tmp_path / "recon_sct_gep_A_from_100_bulksamples.csv"
+    old.write_text("old", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="fresh evaluation"):
+        _require_fresh_sct_evaluation(tmp_path)
+    assert old.read_text(encoding="utf-8") == "old"
