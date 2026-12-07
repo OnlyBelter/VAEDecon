@@ -595,7 +595,8 @@ def test_reconstruction_preflight_checks_stage_metadata_and_cache_identity(tmp_p
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_three_stages_share_filtered_genes_labels_and_matched_targets(tmp_path, monkeypatch, compiled):
+@pytest.mark.parametrize("storage", ["dense", "indexed"])
+def test_three_stages_share_filtered_genes_labels_and_matched_targets(tmp_path, monkeypatch, compiled, storage):
     genes = ["g1", "g2", "g3"]
     cells = ["CD4 T", "Cancer Cells", "CAFs"]
     bulk_path, sct_path, mapping_path = tmp_path / "bulk.h5ad", tmp_path / "sct.h5ad", tmp_path / "mapping.csv"
@@ -624,6 +625,7 @@ def test_three_stages_share_filtered_genes_labels_and_matched_targets(tmp_path, 
     config = VAEDeconConfig.from_dict({
         "data": {
             "data_dir": str(tmp_path), "remove_low_var_genes": True, "min_var": 1,
+            "matched_sct_target_storage": storage,
             "sct_file_path": [str(sct_path)],
             "training_target_sets": {"bulk": {
                 "training_set_file_path": str(bulk_path),

@@ -153,7 +153,32 @@ class ReadH5AD(object):
             ]
             # In backed mode, AnnData.copy() requires a filename. Use to_memory() for in-RAM processing.
             if getattr(self.dataset, "isbacked", False):
-                adata_slice = adata_view.to_memory()
+                try:
+                    adata_slice = adata_view.to_memory()
+                except TypeError as exc:
+                    if (
+                        "Only one indexing vector" not in str(exc)
+                        or actual_obs_to_slice is None
+                        or actual_vars_to_slice is None
+                    ):
+                        raise
+                    # h5py cannot fancy-index both axes; limit the temporary
+                    # full-gene read to a bounded group of observations.
+                    data = np.empty(
+                        (len(actual_obs_to_slice), len(actual_vars_to_slice)), dtype=np.float32
+                    )
+                    for start in range(0, len(actual_obs_to_slice), 1024):
+                        stop = min(start + 1024, len(actual_obs_to_slice))
+                        chunk = self.dataset[actual_obs_to_slice[start:stop], :].to_memory()
+                        selected = chunk[:, actual_vars_to_slice].X
+                        data[start:stop] = (
+                            selected.toarray() if hasattr(selected, "toarray") else selected
+                        )
+                    adata_slice = an.AnnData(
+                        X=data,
+                        obs=pd.DataFrame(index=pd.Index(actual_obs_to_slice)),
+                        var=pd.DataFrame(index=pd.Index(actual_vars_to_slice)),
+                    )
             else:
                 # Slicing AnnData usually returns a view. .copy() makes it an independent object in memory.
                 adata_slice = adata_view.copy()
@@ -566,7 +591,22 @@ def get_gene_mean_std_across_cell_types(sct_dataset_fp: str, result_fp, gene_lis
 
                 if len(selected_obs_positions) > 0 and len(source_gene_positions) > 0:
                     x = h5ad[selected_obs_positions, source_gene_positions]
-                    exp_avg, exp_std = _compute_log_space_cpm_stats(x.X)
+                    try:
+                        selected_values = x.X
+                    except TypeError as exc:
+                        if "Only one indexing vector" not in str(exc):
+                            raise
+                        selected_values = np.empty(
+                            (len(selected_obs_positions), len(source_gene_positions)),
+                            dtype=np.float32,
+                        )
+                        for start in range(0, len(selected_obs_positions), 1024):
+                            stop = min(start + 1024, len(selected_obs_positions))
+                            chunk = h5ad[selected_obs_positions[start:stop], :].to_memory().X
+                            if hasattr(chunk, "toarray"):
+                                chunk = chunk.toarray()
+                            selected_values[start:stop] = chunk[:, source_gene_positions]
+                    exp_avg, exp_std = _compute_log_space_cpm_stats(selected_values)
                     exp_avg_full[target_gene_positions] = exp_avg
                     exp_std_full[target_gene_positions] = exp_std
 

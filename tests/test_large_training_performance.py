@@ -462,3 +462,42 @@ def test_progress_reports_training_and_validation_and_is_rank_zero_only(caplog):
     trainer.is_global_zero = False
     progress.on_train_batch_end(trainer, None, None, None, 1)
     assert len(caplog.records) == count
+
+
+@pytest.mark.parametrize("mask_kind", ["all", "mixed", "singleton", "empty"])
+def test_similarity_loss_preserves_reference_values_and_gradients(mask_kind):
+    torch.manual_seed(21)
+    pred = torch.randn((6, 11, 4), dtype=torch.float64, requires_grad=True)
+    truth = torch.randn_like(pred)
+    presence = torch.ones((6, 4), dtype=torch.bool)
+    proportions = torch.ones((6, 4), dtype=torch.float64)
+    if mask_kind == "mixed":
+        presence[0, 0] = False
+        proportions[1, 1] = 0.0
+        presence[1:, 2] = False
+    elif mask_kind == "singleton":
+        presence[1:, :] = False
+    elif mask_kind == "empty":
+        presence[:] = False
+
+    active = presence & (proportions >= 0.01)
+    reference_terms = []
+    for cell_type in range(4):
+        mask = active[:, cell_type]
+        if int(mask.sum()) < 2:
+            continue
+        pred_ct = torch.nn.functional.normalize(pred[mask, :, cell_type], dim=1, eps=1e-8)
+        true_ct = torch.nn.functional.normalize(truth[mask, :, cell_type], dim=1, eps=1e-8)
+        pred_cos = pred_ct @ pred_ct.T
+        true_cos = true_ct @ true_ct.T
+        off_diagonal = ~torch.eye(pred_cos.shape[0], dtype=torch.bool)
+        reference_terms.append((pred_cos - true_cos).abs()[off_diagonal].mean())
+    expected = torch.stack(reference_terms).mean() if reference_terms else pred.sum() * 0
+    expected_grad = torch.autograd.grad(expected, pred, retain_graph=True)[0]
+
+    actual = VAE._masked_inter_sample_similarity_loss(
+        object(), pred, truth, presence, proportions, 0.01
+    )
+    actual_grad = torch.autograd.grad(actual.mean(), pred)[0]
+    torch.testing.assert_close(actual, expected.expand(6), rtol=1e-7, atol=1e-9)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-7, atol=1e-9)

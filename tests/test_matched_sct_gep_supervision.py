@@ -1061,6 +1061,56 @@ def test_gepdataset_scales_true_sct_gep_targets_for_cache(
         )
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_indexed_dataset_matches_dense_and_reloads(tmp_path, compressed):
+    bulk = tmp_path / "bulk.h5ad"
+    ref = tmp_path / "ref.h5ad"
+    mapping = tmp_path / "mapping.csv"
+    genes = ["g1", "g2", "g3"]
+    _write_h5ad(
+        bulk, np.array([[1, 2, 3], [3, 4, 5]], dtype=np.float32),
+        ["a", "b"], genes, pd.DataFrame({"CT1": [0.7, 0.8], "CT2": [0.3, 0.2]}),
+    )
+    _write_h5ad(
+        ref, np.log2(np.array([[11, 31, 961], [31, 11, 100]], dtype=np.float32)),
+        ["x", "y"], genes, pd.DataFrame(index=["x", "y"]),
+    )
+    pd.DataFrame(
+        {"cell_type": ["CT1", "CT2", "CT1"], "selected_cell_id": ["x", "y", "x"]},
+        index=["a", "a", "b"],
+    ).to_csv(mapping)
+    target_sets = {
+        "set": {
+            "training_set_file_path": bulk,
+            "training_set_sample2cell_id_file_path": mapping,
+            "training_sct_gep_file_path": ref,
+        }
+    }
+    common = dict(
+        file_paths=[bulk], scaling_by_constant=True, scaling_factor=20.0,
+        training_target_sets=target_sets, cache_compress=compressed,
+    )
+    dense = GEPDataset(GEPDatasetConfig(processed_data_dir=tmp_path / "dense", **common))
+    config = GEPDatasetConfig(
+        processed_data_dir=tmp_path / "indexed",
+        matched_sct_target_storage="indexed",
+        **common,
+    )
+    indexed = GEPDataset(config)
+    np.testing.assert_allclose(indexed.true_sct_gep[:], dense.true_sct_gep[:], rtol=1e-6)
+    np.testing.assert_array_equal(indexed.true_sct_gep_present_mask, dense.true_sct_gep_present_mask)
+    np.testing.assert_allclose(indexed[0].true_sct_gep, dense[0].true_sct_gep)
+    gene_means = np.array([[0.1, 0.2], [0.3, 0.4], [0.2, 0.1]], dtype=np.float32)
+    np.testing.assert_allclose(
+        np.var(indexed.true_sct_gep[:] - gene_means, axis=1),
+        np.var(dense.true_sct_gep[:] - gene_means, axis=1),
+        rtol=1e-6,
+    )
+    assert not indexed.cache.true_sct_gep_path.exists()
+    reloaded = GEPDataset(config)
+    np.testing.assert_allclose(reloaded.true_sct_gep[:], dense.true_sct_gep[:], rtol=1e-6)
+
+
 def test_matched_sct_gep_loss_masks_low_prop_cell_types():
     vae = VAE.__new__(VAE)
     vae.scaling_factor = 1.0

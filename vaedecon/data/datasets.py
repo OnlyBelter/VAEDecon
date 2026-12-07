@@ -315,18 +315,7 @@ def _load_cached_aligned_sct_geps(
 
     cached_index = set(cached_df.index.tolist())
     present_ids = [cid for cid in selected_cell_ids if cid in cached_index]
-    if cache_sct_query_results:
-        sct_geps_df_raw = cached_df.loc[present_ids, :]
-    else:
-        sct_loader = ReadH5AD(sct_gep_fp, backed="r")
-        try:
-            sct_geps_df_raw = sct_loader.get_df(
-                obs_names=present_ids,
-                var_names=target_gene_list,
-                round_decimals=None,
-            )
-        finally:
-            sct_loader.close()
+    sct_geps_df_raw = cached_df.loc[present_ids, :]
 
     if sct_geps_df_raw.empty:
         return pd.DataFrame(columns=target_gene_list)
@@ -744,6 +733,9 @@ class GEPCacheManager:
         self.true_sct_gep_present_mask_path = self.cache_dir / (
             "true_sct_gep_present_mask.npz" if self.compress else "true_sct_gep_present_mask.npy"
         )
+        self.indexed_sct_bank_path = self.cache_dir / "indexed_sct_bank.npy"
+        self.indexed_sct_indices_path = self.cache_dir / "indexed_sct_indices.npy"
+        self.indexed_sct_metadata_path = self.cache_dir / "indexed_sct_metadata.json"
         self.common_gene_list_path = self.cache_dir / "common_gene_list.txt"
         self.gene_list_path = self.cache_dir / "gene_list.txt"
         self.cell_types_path = self.cache_dir / "cell_types.txt"
@@ -1576,6 +1568,51 @@ class _ConcatenatedFeatures:
         return np.stack(rows) if rows else np.empty((0, self.shape[1]), dtype=self.dtype)
 
 
+class _IndexedSCTTargets:
+    """Read batch-sized dense targets from a shared profile bank."""
+
+    def __init__(self, bank: np.ndarray, indices: np.ndarray):
+        self.bank = bank
+        self.indices = indices
+        self.shape = (indices.shape[0], bank.shape[1], indices.shape[1])
+        self.size = int(np.prod(self.shape))
+        self.dtype = np.dtype(np.float32)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for name in ("bank", "indices"):
+            value = state[name]
+            if isinstance(value, np.memmap) and value.filename:
+                state[name] = None
+                state[f"_{name}_path"] = str(value.filename)
+        return state
+
+    def __setstate__(self, state):
+        for name in ("bank", "indices"):
+            path = state.pop(f"_{name}_path", None)
+            if path is not None:
+                state[name] = np.load(path, mmap_mode="r", allow_pickle=False)
+        self.__dict__.update(state)
+
+    def __getitem__(self, key):
+        row_key = key[0] if isinstance(key, tuple) else key
+        rows = np.asarray(self.indices[row_key])
+        single_row = rows.ndim == 1
+        if single_row:
+            rows = rows[np.newaxis, :]
+        if self.bank.shape[0] == 0:
+            result = np.zeros((len(rows), self.shape[1], self.shape[2]), dtype=np.float32)
+        else:
+            result = np.asarray(self.bank[np.maximum(rows, 0)]).transpose(0, 2, 1)
+            result = np.where((rows >= 0)[:, None, :], result, 0.0)
+        if single_row:
+            result = result[0]
+        if isinstance(key, tuple):
+            remaining = key[1:] if single_row else (slice(None),) + key[1:]
+            result = result[remaining]
+        return result
+
+
 class GEPDataset(Dataset):
     """
     Memory-efficient Dataset class for GEP data with lazy loading and cache support.
@@ -1709,14 +1746,23 @@ class GEPDataset(Dataset):
         }
         if self.config.training_target_sets:
             expected["sct_target_scale"] = SCT_TARGET_SCALE_VERSION
+            if self.config.matched_sct_target_storage == "indexed":
+                expected["matched_sct_target_storage"] = "indexed"
         if marker.is_file() and not self.config.force_reprocess:
             if json.loads(marker.read_text(encoding="utf-8")) != expected:
                 raise ValueError("Staged reconstruction cache metadata does not match bulk inputs")
+            target_path = (
+                self.cache.indexed_sct_metadata_path
+                if self.config.matched_sct_target_storage == "indexed"
+                else self.cache.true_sct_gep_path
+            )
             if self.config.training_target_sets and (
-                not self.cache.true_sct_gep_path.is_file()
+                not target_path.is_file()
                 or not self.cache.true_sct_gep_present_mask_path.is_file()
             ):
                 raise ValueError("Staged reconstruction cache is missing matched targets")
+            if self.config.training_target_sets and self.config.matched_sct_target_storage == "indexed":
+                self._validate_indexed_sct_cache()
             return
         if self.config.protect_existing_cache and any(self.processed_data_dir.iterdir()):
             raise FileExistsError(f"Processed training cache contains existing files: {self.processed_data_dir}")
@@ -1724,7 +1770,11 @@ class GEPDataset(Dataset):
             targets, masks, pre_saved, temp_paths = self._build_true_sct_gep_targets(
                 self.sample_ids, self.gene_list, self.cell_types
             )
-            if self.apply_scaling and len(self.sample_ids) <= _LARGE_SCT_TARGET_SAMPLE_THRESHOLD:
+            if (
+                self.apply_scaling
+                and self.config.matched_sct_target_storage == "dense"
+                and len(self.sample_ids) <= _LARGE_SCT_TARGET_SAMPLE_THRESHOLD
+            ):
                 for start in range(0, len(self.sample_ids), self.chunk_size):
                     targets[start:start + self.chunk_size] /= float(self.scaling_value)
                 if hasattr(targets, "flush"):
@@ -1776,6 +1826,13 @@ class GEPDataset(Dataset):
         if self._true_sct_gep is None:
             if self.cache is None:
                 self._true_sct_gep = np.array([], dtype=np.float32)
+                return self._true_sct_gep
+            if self.config.matched_sct_target_storage == "indexed" and self.config.training_target_sets:
+                self._validate_indexed_sct_cache()
+                self._true_sct_gep = _IndexedSCTTargets(
+                    np.load(self.cache.indexed_sct_bank_path, mmap_mode="r", allow_pickle=False),
+                    np.load(self.cache.indexed_sct_indices_path, mmap_mode="r", allow_pickle=False),
+                )
                 return self._true_sct_gep
             self._true_sct_gep = self.cache.load_optional_array(
                 array_path=self.cache.true_sct_gep_path,
@@ -1935,6 +1992,7 @@ class GEPDataset(Dataset):
             if (
                 self.apply_scaling
                 and true_sct_gep_array is not None
+                and self.config.matched_sct_target_storage == "dense"
                 and not large_sct_target_build
             ):
                 if sct_target_arrays_pre_saved:
@@ -2044,6 +2102,142 @@ class GEPDataset(Dataset):
             f"{self._n_genes} genes"
         )
 
+    def _indexed_sct_identity(self, sample_ids, gene_list, cell_types) -> str:
+        sources = {}
+        for name, target in sorted(self.config.training_target_sets.items()):
+            sources[name] = {}
+            for field in (
+                "training_set_file_path",
+                "training_set_sample2cell_id_file_path",
+                "training_sct_gep_file_path",
+            ):
+                path = Path(getattr(target, field)).expanduser().resolve()
+                stat = path.stat()
+                sources[name][field] = [str(path), stat.st_size, stat.st_mtime_ns]
+        payload = {
+            "version": 1,
+            "scale_version": SCT_TARGET_SCALE_VERSION,
+            "scaling": float(self.scaling_value) if self.apply_scaling else None,
+            "genes": list(gene_list),
+            "cell_types": list(cell_types),
+            "sample_ids": list(sample_ids),
+            "sources": sources,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _validate_indexed_sct_cache(self) -> None:
+        cache = self.cache
+        required = (
+            cache.indexed_sct_metadata_path,
+            cache.indexed_sct_bank_path,
+            cache.indexed_sct_indices_path,
+            cache.true_sct_gep_present_mask_path,
+        )
+        if not all(path.is_file() for path in required):
+            raise ValueError("Indexed SCT target cache is incomplete; use a fresh cache directory.")
+        metadata = json.loads(cache.indexed_sct_metadata_path.read_text(encoding="utf-8"))
+        expected = self._indexed_sct_identity(self.sample_ids, self.gene_list, self.cell_types)
+        if metadata.get("identity") != expected:
+            raise ValueError("Indexed SCT target cache does not match its inputs; use a fresh cache directory.")
+        bank = np.load(cache.indexed_sct_bank_path, mmap_mode="r", allow_pickle=False)
+        indices = np.load(cache.indexed_sct_indices_path, mmap_mode="r", allow_pickle=False)
+        if (
+            bank.dtype != np.float32
+            or bank.ndim != 2
+            or bank.shape[1] != len(self.gene_list)
+            or indices.dtype != np.int32
+            or indices.shape != (len(self.sample_ids), len(self.cell_types))
+            or metadata.get("bank_rows") != bank.shape[0]
+        ):
+            raise ValueError("Indexed SCT target cache has invalid array metadata.")
+        mask = cache.load_optional_array(
+            cache.true_sct_gep_present_mask_path,
+            "true_sct_gep_present_mask",
+            use_memmap=self.use_memmap,
+            dtype=bool,
+        )
+        if (
+            mask.shape != indices.shape
+            or np.any(indices < -1)
+            or np.any(indices >= bank.shape[0])
+            or not np.array_equal(mask, indices >= 0)
+        ):
+            raise ValueError("Indexed SCT target cache has invalid indices or presence masks.")
+
+    def _build_indexed_sct_targets(self, sample_ids, gene_list, cell_types):
+        """Build a float32 profile bank and sample-by-cell-type row indices."""
+        sample_positions = {str(sample_id): i for i, sample_id in enumerate(sample_ids)}
+        if len(sample_positions) != len(sample_ids):
+            raise ValueError("Processed sample IDs are duplicated.")
+        groups = {}
+        for name, target in self.config.training_target_sets.items():
+            raw_ids = _load_bulk_sample_ids_from_file(target.training_set_file_path)
+            exclusions = getattr(self, "_staged_excluded_ids", set())
+            raw_ids = [sid for sid in raw_ids if f"{name}::{sid}" not in exclusions]
+            namespaced = _namespace_sample_ids(raw_ids, namespace=str(name))
+            missing = [sid for sid in namespaced if sid not in sample_positions]
+            if missing:
+                raise ValueError(f"Could not align matched sctGEP targets: {missing[:5]}")
+            mapping = _filter_sample2cell_mapping(
+                Path(target.training_set_sample2cell_id_file_path), raw_ids
+            )
+            source = str(Path(target.training_sct_gep_file_path).expanduser().resolve())
+            group = groups.setdefault(source, {"ids": {}, "items": []})
+            group["items"].append((name, mapping))
+            group["ids"].update((str(cid), None) for cid in mapping["selected_cell_id"].unique())
+
+        n_profiles = sum(len(group["ids"]) for group in groups.values())
+        if n_profiles >= np.iinfo(np.int32).max:
+            raise ValueError("Too many SCT profiles for int32 indices.")
+        bank = np.lib.format.open_memmap(
+            self.cache.indexed_sct_bank_path, mode="w+", dtype=np.float32,
+            shape=(n_profiles, len(gene_list)),
+        )
+        indices = np.full((len(sample_ids), len(cell_types)), -1, dtype=np.int32)
+        cell_positions = {str(cell_type): i for i, cell_type in enumerate(cell_types)}
+        offset = 0
+        for source, group in groups.items():
+            profile_positions = {}
+            selected_ids = list(group["ids"])
+            for start in range(0, len(selected_ids), 4096):
+                aligned = _load_cached_aligned_sct_geps(
+                    sct_gep_fp=Path(source),
+                    selected_cell_ids=selected_ids[start:start + 4096],
+                    target_gene_list=gene_list,
+                    cache_sct_query_results=False,
+                )
+                values = aligned.to_numpy(dtype=np.float32, copy=True)
+                if self.apply_scaling:
+                    values = _scale_sct_gep_values_in_place(
+                        values, float(self.scaling_value), "scale_sctGEP_reference"
+                    )
+                bank[offset:offset + len(values)] = values
+                profile_positions.update(
+                    (str(cell_id), offset + i) for i, cell_id in enumerate(aligned.index)
+                )
+                offset += len(values)
+                del aligned, values
+            for name, mapping in group["items"]:
+                rows = pd.Index(_namespace_sample_ids(mapping.index.astype(str), str(name))).map(
+                    sample_positions
+                ).to_numpy()
+                columns = mapping["cell_type"].astype(str).map(cell_positions).fillna(-1).to_numpy(dtype=np.int64)
+                profiles = mapping["selected_cell_id"].astype(str).map(profile_positions).fillna(-1).to_numpy(dtype=np.int64)
+                valid = (columns >= 0) & (profiles >= 0)
+                indices[rows[valid].astype(np.int64), columns[valid]] = profiles[valid]
+        bank.flush()
+        np.save(self.cache.indexed_sct_indices_path, indices)
+        mask = indices >= 0
+        self.cache.save_optional_array(
+            self.cache.true_sct_gep_present_mask_path, mask, "true_sct_gep_present_mask"
+        )
+        metadata = {
+            "identity": self._indexed_sct_identity(sample_ids, gene_list, cell_types),
+            "bank_rows": n_profiles,
+        }
+        self.cache.indexed_sct_metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        return _IndexedSCTTargets(bank, indices), mask, True, []
+
     def _build_true_sct_gep_targets(
         self,
         sample_ids: list[str],
@@ -2051,6 +2245,8 @@ class GEPDataset(Dataset):
         cell_types: list[str],
     ) -> tuple[np.ndarray, np.ndarray, bool, list[Path]]:
         """Build dataset-aligned matched sctGEP targets for configured training bulk sets."""
+        if self.config.matched_sct_target_storage == "indexed":
+            return self._build_indexed_sct_targets(sample_ids, gene_list, cell_types)
         n_samples = len(sample_ids)
         n_genes = len(gene_list)
         n_cell_types = len(cell_types)

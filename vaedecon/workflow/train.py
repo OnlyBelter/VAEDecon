@@ -1127,6 +1127,8 @@ class VAEDeconTrainer:
         }
         if training_targets_payload:
             payload["sct_target_scale"] = SCT_TARGET_SCALE_VERSION
+            if self.config.data.matched_sct_target_storage != "dense":
+                payload["matched_sct_target_storage"] = self.config.data.matched_sct_target_storage
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:16]
 
@@ -1258,6 +1260,7 @@ class VAEDeconTrainer:
             pooled_sc_sample_size=self.config.data.pooled_sc_sample_size,
             pooled_sc_seed=self.config.data.pooled_sc_seed,
             training_target_sets=training_target_sets,
+            matched_sct_target_storage=self.config.data.matched_sct_target_storage,
             sample_id_namespace_by_path=namespaces,
             training_sct_gep_cell_prop_threshold=self.config.data.training_sct_gep_cell_prop_threshold,
             processed_data_dir=self._processed_training_set_dir,

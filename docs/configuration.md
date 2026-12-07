@@ -119,6 +119,17 @@ If the configured model directory already contains a checkpoint,
 `train_vaedecon` skips training. To train with changed data, use a new
 `training.naming_postfix` so the run uses a new model directory.
 
+#### Indexed matched targets
+
+Set `data.matched_sct_target_storage: indexed` to build an experimental
+float32 reference-profile bank and integer indices for matched SCT targets.
+The default, `dense`, retains the existing cache format. Indexed and dense
+caches use separate keys; changing the setting does not modify an existing
+cache. Indexed profiles use the ordered model gene list and are renormalized
+over that selected list before log transformation and optional scaling.
+Cache validation uses file paths, sizes, and modification times rather than
+full file hashes.
+
 ### Reference gene mean and standard deviation
 
 VAEDecon can compute reference gene mean and standard deviation from either
@@ -274,6 +285,35 @@ diagnosis. It is useful when you need to answer questions like:
 - are predictions saved correctly after training.
 
 You usually do not need this block for normal experiments.
+
+### Short performance comparisons
+
+Use a small dataset for a quick correctness check. For representative
+throughput, use the full training set and set each selected stage's
+`max_epochs` to a small value such as 10 in a separate configuration. Use a
+fresh `training.naming_postfix` for each comparison and preserve existing
+checkpoints and caches. Keep the same seed, batch size, worker counts,
+precision, stage checkpoints, and input files when comparing two versions.
+These short runs measure speed, not convergence or final model quality. A
+10-epoch run may not complete the configured learning-rate warmup.
+
+From the repository root, use the read-only component benchmark to compare
+the original and current similarity loss, finite checks, or target loading:
+
+```bash
+python -m examples.benchmark_training_performance loss --device cuda
+python -m examples.benchmark_training_performance loss --device cuda --phase validation
+python -m examples.benchmark_training_performance finite --device cuda
+python -m examples.benchmark_training_performance loader --storage indexed --cache-dir /path/to/processed-cache
+```
+
+Use `--storage dense` with a dense cache. Loader mode reads uncompressed
+`.npy` target caches only. Compare the same number of batches and worker
+counts on both caches, and record server GPU utilization, CPU memory, and
+storage activity. Loader memory reporting covers the parent process only.
+The benchmark reports warmup separately; `--compile` enables compilation for
+the similarity comparison. Whole-stage timings remain necessary to establish
+whether an optimization improves end-to-end training.
 
 ## Staged training on main
 

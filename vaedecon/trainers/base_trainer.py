@@ -282,6 +282,18 @@ def _collect_non_finite_output_terms(output: Any) -> list[str]:
     if output is None or not hasattr(output, "items"):
         return []
 
+    finite_by_device: dict[torch.device, list[torch.Tensor]] = {}
+    invalid_scalar = False
+    for value in output.values():
+        if torch.is_tensor(value):
+            finite_by_device.setdefault(value.device, []).append(torch.isfinite(value).all())
+        elif isinstance(value, (float, int, np.floating, np.integer)):
+            invalid_scalar |= not np.isfinite(float(value))
+    if not invalid_scalar and all(
+        bool(torch.stack(checks).all()) for checks in finite_by_device.values()
+    ):
+        return []
+
     issues: list[str] = []
     for name, value in output.items():
         if value is None:

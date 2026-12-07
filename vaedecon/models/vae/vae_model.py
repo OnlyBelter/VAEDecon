@@ -1651,44 +1651,35 @@ class VAE(BaseAE):
         cell_prop_threshold: float,
     ) -> torch.Tensor:
         """Match batch-local cell-type-wise inter-sample cosine geometry in log space."""
-        pairwise_cosine_fn = getattr(
-            type(self),
-            "_pairwise_cosine_similarity_matrix",
-            VAE._pairwise_cosine_similarity_matrix,
-        )
         active_mask = true_sct_gep_present_mask & (true_cell_prop >= cell_prop_threshold)  # (B, C)
-
-        per_sample_loss = torch.zeros(
-            (pred_all_types_log.shape[0],),
-            device=pred_all_types_log.device,
-            dtype=pred_all_types_log.dtype,
+        batch_size = pred_all_types_log.shape[0]
+        off_diagonal = ~torch.eye(
+            batch_size, device=pred_all_types_log.device, dtype=torch.bool
         )
-        active_cell_type_count = 0
+        total_loss = pred_all_types_log.new_zeros(())
+        active_cell_type_count = pred_all_types_log.new_zeros(())
 
         for cell_type_idx in range(pred_all_types_log.shape[2]):
             sample_mask = active_mask[:, cell_type_idx]
-            n_active = int(sample_mask.sum().item())
-            if n_active < 2:
-                continue
+            pair_mask = sample_mask[:, None] & sample_mask[None, :] & off_diagonal
+            pred_ct = torch.where(sample_mask[:, None], pred_all_types_log[:, :, cell_type_idx], 0.0)
+            true_ct = torch.where(sample_mask[:, None], true_all_types_log[:, :, cell_type_idx], 0.0)
+            pred_ct = F.normalize(pred_ct, p=2, dim=1, eps=EPS)
+            true_ct = F.normalize(true_ct, p=2, dim=1, eps=EPS)
+            pred_cosine = pred_ct @ pred_ct.transpose(0, 1)
+            true_cosine = true_ct @ true_ct.transpose(0, 1)
+            pair_count = pair_mask.sum()
+            difference = (pred_cosine - true_cosine).abs()
+            reduction_dtype = (
+                torch.float32 if difference.dtype in (torch.float16, torch.bfloat16)
+                else difference.dtype
+            )
+            cell_type_loss = torch.where(pair_mask, difference, 0.0).sum(dtype=reduction_dtype)
+            cell_type_loss = (cell_type_loss / pair_count.clamp_min(1)).to(difference.dtype)
+            total_loss = total_loss + cell_type_loss
+            active_cell_type_count = active_cell_type_count + (pair_count > 0)
 
-            pred_ct = pred_all_types_log[sample_mask, :, cell_type_idx]  # (B_active, G)
-            true_ct = true_all_types_log[sample_mask, :, cell_type_idx]  # (B_active, G)
-
-            pred_cosine = pairwise_cosine_fn(self, pred_ct)
-            true_cosine = pairwise_cosine_fn(self, true_ct)
-
-            off_diag_mask = ~torch.eye(n_active, device=pred_cosine.device, dtype=torch.bool)
-            if not off_diag_mask.any():
-                continue
-
-            cell_type_loss = (pred_cosine - true_cosine).abs()[off_diag_mask].mean()
-            per_sample_loss = per_sample_loss + cell_type_loss
-            active_cell_type_count += 1
-
-        if active_cell_type_count == 0:
-            return per_sample_loss
-
-        return per_sample_loss / float(active_cell_type_count)
+        return (total_loss / active_cell_type_count.clamp_min(1)).expand(batch_size)
 
     def _inter_sample_similarity_loss(
         self,

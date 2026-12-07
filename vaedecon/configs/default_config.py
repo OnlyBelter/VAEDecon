@@ -584,6 +584,10 @@ class DataConfig(BaseConfig):
     sct_gep_file_path: str | Path = ''  # Used for query sampled sctGEPs in test set
     test_sets: Dict[str, TestSetConfig] = Field(default_factory=dict)
     training_target_sets: Dict[str, TrainingSetSCTTargetConfig] = Field(default_factory=dict)
+    matched_sct_target_storage: Literal["dense", "indexed"] = Field(
+        default="dense",
+        description="Storage format for matched SCT training targets.",
+    )
     training_sct_gep_cell_prop_threshold: float = Field(
         default=0.005,
         ge=0.0,
