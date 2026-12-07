@@ -1,5 +1,6 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import gc
 import hashlib
 import json
@@ -322,6 +323,104 @@ def _load_cached_aligned_sct_geps(
 
     aligned = _reindex_expression_to_gene_list(sct_geps_df_raw, target_gene_list)
     return _normalize_matched_sct_geps(aligned, sct_gep_fp)
+
+
+def _read_indexed_csc_block(matrix, selected_rows, gene_positions, block_bytes):
+    """Gather CSC columns without materializing the full sparse source."""
+    group = getattr(matrix, "group", None)
+    if group is None:
+        group = getattr(matrix, "_group", None)
+    if group is None:
+        raise ValueError("Cannot access the backed CSC reference arrays.")
+    source_indices = group["indices"]
+    source_values = group["data"]
+    indptr = group["indptr"]
+    result = np.zeros((len(selected_rows), len(gene_positions)), dtype=matrix.dtype)
+    bytes_per_entry = source_indices.dtype.itemsize + source_values.dtype.itemsize
+    entries_per_block = max(1, block_bytes // max(1, bytes_per_entry))
+    for column, gene_position in enumerate(gene_positions):
+        start, end = int(indptr[gene_position]), int(indptr[gene_position + 1])
+        for offset in range(start, end, entries_per_block):
+            stop = min(offset + entries_per_block, end)
+            rows = np.asarray(source_indices[offset:stop])
+            locations = np.searchsorted(selected_rows, rows)
+            valid = locations < len(selected_rows)
+            valid[valid] &= selected_rows[locations[valid]] == rows[valid]
+            if valid.any():
+                values = np.asarray(source_values[offset:stop])
+                np.add.at(result[:, column], locations[valid], values[valid])
+    return result
+
+
+def _iter_indexed_sct_profiles(
+    sct_gep_fp: Path,
+    selected_cell_ids: Sequence[str],
+    target_gene_list: Sequence[str],
+    *,
+    block_bytes: int = _SCT_TARGET_MAX_BLOCK_BYTES,
+):
+    """Yield normalized profiles from bounded source-ordered row reads."""
+    if not selected_cell_ids:
+        return
+    reader = ReadH5AD(sct_gep_fp, backed="r")
+    try:
+        source = reader.get_h5ad()
+        source_rows = {str(name): i for i, name in enumerate(source.obs_names)}
+        positions = np.array(
+            sorted({source_rows[str(name)] for name in selected_cell_ids if str(name) in source_rows}),
+            dtype=np.int64,
+        )
+        source_genes = pd.Index(source.var_names)
+        if not source_genes.is_unique:
+            raise ValueError(f"Duplicate gene names in SCT reference: {sct_gep_fp}")
+        gene_positions = source_genes.get_indexer(target_gene_list)
+        present_genes = gene_positions >= 0
+        if positions.size == 0 or not present_genes.any():
+            return
+
+        matrix = source.X
+        sparse_format = getattr(matrix, "format", None)
+        if sparse_format is None:
+            sparse_format = getattr(matrix, "format_str", None)
+        # Account conservatively for dense values and sparse index arrays.
+        bytes_per_row = max(1, source.n_vars * max(16, np.dtype(matrix.dtype).itemsize))
+        rows_per_block = max(1, block_bytes // bytes_per_row)
+        chunks = getattr(matrix, "chunks", None)
+        chunk_rows = int(chunks[0]) if chunks else 1
+        align_chunks = 1 < chunk_rows <= rows_per_block
+        if align_chunks:
+            rows_per_block = (rows_per_block // chunk_rows) * chunk_rows
+        current = 0
+        while current < len(positions):
+            first = int(positions[current])
+            if align_chunks:
+                first = (first // chunk_rows) * chunk_rows
+            stop_at = min(source.n_obs, first + rows_per_block)
+            following = int(np.searchsorted(positions, stop_at, side="left"))
+            selected_rows = positions[current:following]
+            stop = int(selected_rows[-1]) + 1
+            if align_chunks:
+                stop = min(source.n_obs, ((stop + chunk_rows - 1) // chunk_rows) * chunk_rows)
+            if sparse_format == "csc":
+                block = _read_indexed_csc_block(
+                    matrix, selected_rows, gene_positions[present_genes], block_bytes
+                )
+            else:
+                block = matrix[first:stop, :]
+                block = block[selected_rows - first, :][:, gene_positions[present_genes]]
+                if hasattr(block, "toarray"):
+                    block = block.toarray()
+            values = np.zeros((len(selected_rows), len(target_gene_list)), dtype=np.float32)
+            values[:, present_genes] = np.asarray(block, dtype=np.float32)
+            aligned = pd.DataFrame(
+                values,
+                index=source.obs_names[selected_rows],
+                columns=target_gene_list,
+            )
+            yield _normalize_matched_sct_geps(aligned, sct_gep_fp)
+            current = following
+    finally:
+        reader.close()
 
 
 def _filter_sample2cell_mapping(
@@ -2199,24 +2298,41 @@ class GEPDataset(Dataset):
         for source, group in groups.items():
             profile_positions = {}
             selected_ids = list(group["ids"])
-            for start in range(0, len(selected_ids), 4096):
-                aligned = _load_cached_aligned_sct_geps(
-                    sct_gep_fp=Path(source),
-                    selected_cell_ids=selected_ids[start:start + 4096],
-                    target_gene_list=gene_list,
-                    cache_sct_query_results=False,
-                )
-                values = aligned.to_numpy(dtype=np.float32, copy=True)
-                if self.apply_scaling:
-                    values = _scale_sct_gep_values_in_place(
-                        values, float(self.scaling_value), "scale_sctGEP_reference"
+            progress_logger = logging.getLogger("vaedecon.data.indexed_sct")
+            started_at = last_report = time.monotonic()
+            progress_logger.info(
+                "Building indexed SCT bank from %s: %s selected profiles",
+                source, len(selected_ids),
+            )
+            with closing(_iter_indexed_sct_profiles(
+                sct_gep_fp=Path(source),
+                selected_cell_ids=selected_ids,
+                target_gene_list=gene_list,
+            )) as batches:
+                for aligned in batches:
+                    values = aligned.to_numpy(dtype=np.float32, copy=True)
+                    if self.apply_scaling:
+                        np.divide(values, float(self.scaling_value), out=values)
+                    bank[offset:offset + len(values)] = values
+                    profile_positions.update(
+                        (str(cell_id), offset + i) for i, cell_id in enumerate(aligned.index)
                     )
-                bank[offset:offset + len(values)] = values
-                profile_positions.update(
-                    (str(cell_id), offset + i) for i, cell_id in enumerate(aligned.index)
-                )
-                offset += len(values)
-                del aligned, values
+                    offset += len(values)
+                    now = time.monotonic()
+                    if now - last_report >= _SCT_TARGET_PROGRESS_LOG_INTERVAL_SECONDS:
+                        elapsed = max(now - started_at, 1e-9)
+                        progress_logger.info(
+                            "Indexed SCT bank %s: %s/%s profiles loaded in %.1fs (%.1f profiles/s)",
+                            source, len(profile_positions), len(selected_ids),
+                            elapsed, len(profile_positions) / elapsed,
+                        )
+                        last_report = now
+            elapsed = max(time.monotonic() - started_at, 1e-9)
+            progress_logger.info(
+                "Indexed SCT bank %s finished: %s/%s profiles loaded in %.1fs (%.1f profiles/s)",
+                source, len(profile_positions), len(selected_ids),
+                elapsed, len(profile_positions) / elapsed,
+            )
             for name, mapping in group["items"]:
                 rows = pd.Index(_namespace_sample_ids(mapping.index.astype(str), str(name))).map(
                     sample_positions

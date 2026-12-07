@@ -13,10 +13,15 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from vaedecon.data.datasets import _IndexedSCTTargets
+from vaedecon.data.datasets import (
+    _IndexedSCTTargets,
+    _iter_indexed_sct_profiles,
+    _load_cached_aligned_sct_geps,
+)
 from vaedecon.models.base.base_utils import EPS
 from vaedecon.models.vae.vae_model import VAE
 from vaedecon.trainers.base_trainer import _collect_non_finite_output_terms
+from vaedecon.utility.read_file import ReadH5AD
 
 
 def original_similarity(pred, truth, mask):
@@ -185,9 +190,58 @@ def benchmark_finite(args):
     return results
 
 
+def benchmark_reference(args):
+    reader = ReadH5AD(args.reference, backed="r")
+    try:
+        source = reader.get_h5ad()
+        source_ids = source.obs_names.drop_duplicates().to_numpy()
+        genes = (
+            args.gene_list_file.read_text(encoding="utf-8").splitlines()
+            if args.gene_list_file else source.var_names.to_list()
+        )
+        if not genes or args.profiles > len(source_ids):
+            raise ValueError("The gene list must be nonempty and profiles cannot exceed source rows.")
+        rng = np.random.default_rng(args.seed)
+        selected = source_ids[rng.choice(len(source_ids), args.profiles, replace=False)].tolist()
+    finally:
+        reader.close()
+
+    def baseline():
+        for start in range(0, len(selected), 4096):
+            yield _load_cached_aligned_sct_geps(
+                args.reference, selected[start:start + 4096], genes,
+                cache_sct_query_results=False,
+            )
+
+    started_at = time.perf_counter()
+    chunks = (
+        baseline() if args.implementation == "baseline"
+        else _iter_indexed_sct_profiles(args.reference, selected, genes)
+    )
+    count = 0
+    checksum = 0.0
+    for chunk in chunks:
+        values = chunk.to_numpy(dtype=np.float32, copy=False)
+        count += len(values)
+        checksum += float(values.sum(dtype=np.float64))
+    elapsed = time.perf_counter() - started_at
+    return {
+        "implementation": args.implementation,
+        "source": str(args.reference),
+        "profiles_requested": len(selected),
+        "profiles_read": count,
+        "genes": len(genes),
+        "elapsed_seconds": elapsed,
+        "profiles_per_second": count / elapsed,
+        "value_sum": checksum,
+        "platform": platform.system(),
+        "parent_peak_rss_platform_units": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("loss", "finite", "loader"))
+    parser.add_argument("mode", choices=("loss", "finite", "loader", "reference"))
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
@@ -200,16 +254,25 @@ def main():
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--storage", choices=("dense", "indexed"), default="dense")
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--gene-list-file", type=Path)
+    parser.add_argument("--profiles", type=int, default=8192)
+    parser.add_argument("--implementation", choices=("baseline", "candidate"), default="candidate")
     args = parser.parse_args()
     if min(args.batch_size, args.genes, args.cell_types, args.iterations) < 1 or args.warmup < 0:
         parser.error("batch size, dimensions, and iterations must be positive; warmup must be nonnegative")
     if args.mode == "loader" and args.cache_dir is None:
         parser.error("--cache-dir is required for loader mode")
+    if args.mode == "reference" and (args.reference is None or args.profiles < 1):
+        parser.error("reference mode requires --reference and a positive --profiles count")
     if args.workers < 0:
         parser.error("--workers must be nonnegative")
     if args.compile and args.warmup == 0:
         parser.error("--compile requires at least one warmup iteration")
-    functions = {"loss": benchmark_loss, "finite": benchmark_finite, "loader": benchmark_loader}
+    functions = {
+        "loss": benchmark_loss, "finite": benchmark_finite, "loader": benchmark_loader,
+        "reference": benchmark_reference,
+    }
     result = functions[args.mode](args)
     result.update({"torch_version": torch.__version__, "seed": args.seed})
     print(json.dumps(result, indent=2))

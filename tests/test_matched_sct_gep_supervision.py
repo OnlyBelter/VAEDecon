@@ -1062,7 +1062,7 @@ def test_gepdataset_scales_true_sct_gep_targets_for_cache(
 
 
 @pytest.mark.parametrize("compressed", [False, True])
-def test_indexed_dataset_matches_dense_and_reloads(tmp_path, compressed):
+def test_indexed_dataset_matches_dense_and_reloads(tmp_path, compressed, monkeypatch):
     bulk = tmp_path / "bulk.h5ad"
     ref = tmp_path / "ref.h5ad"
     mapping = tmp_path / "mapping.csv"
@@ -1096,6 +1096,25 @@ def test_indexed_dataset_matches_dense_and_reloads(tmp_path, compressed):
         matched_sct_target_storage="indexed",
         **common,
     )
+    original_reader = datasets_module.ReadH5AD
+    reference_opens = []
+
+    class CountingReader:
+        def __init__(self, path, *args, **kwargs):
+            if Path(path).resolve() == ref.resolve():
+                reference_opens.append(path)
+            self.reader = original_reader(path, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.reader, name)
+
+    monkeypatch.setattr(datasets_module, "ReadH5AD", CountingReader)
+    original_iterator = datasets_module._iter_indexed_sct_profiles
+
+    def small_blocks(*args, **kwargs):
+        return original_iterator(*args, block_bytes=1, **kwargs)
+
+    monkeypatch.setattr(datasets_module, "_iter_indexed_sct_profiles", small_blocks)
     indexed = GEPDataset(config)
     np.testing.assert_allclose(indexed.true_sct_gep[:], dense.true_sct_gep[:], rtol=1e-6)
     np.testing.assert_array_equal(indexed.true_sct_gep_present_mask, dense.true_sct_gep_present_mask)
@@ -1109,6 +1128,7 @@ def test_indexed_dataset_matches_dense_and_reloads(tmp_path, compressed):
     assert not indexed.cache.true_sct_gep_path.exists()
     reloaded = GEPDataset(config)
     np.testing.assert_allclose(reloaded.true_sct_gep[:], dense.true_sct_gep[:], rtol=1e-6)
+    assert len(reference_opens) == 1
 
 
 def test_matched_sct_gep_loss_masks_low_prop_cell_types():

@@ -130,6 +130,17 @@ over that selected list before log transformation and optional scaling.
 Cache validation uses file paths, sizes, and modification times rather than
 full file hashes.
 
+The reference reader processes profiles in source order, one bounded block of
+rows at a time, instead of loading the entire expression matrix into memory.
+It uses a 32 MiB target to estimate block size; this is not a limit on total
+memory use, which also includes the profile bank and temporary arrays.
+
+CSC (Compressed Sparse Column) is a matrix storage format that groups stored
+values by column and avoids storing most zeros. In an SCT reference, rows are
+profiles and columns are genes. For CSC references, the reader scans selected
+gene columns for each row block to manage memory use. This access pattern can
+be slower, so preprocessing speed depends on the input layout.
+
 ### Reference gene mean and standard deviation
 
 VAEDecon can compute reference gene mean and standard deviation from either
@@ -314,6 +325,20 @@ storage activity. Loader memory reporting covers the parent process only.
 The benchmark reports warmup separately; `--compile` enables compilation for
 the similarity comparison. Whole-stage timings remain necessary to establish
 whether an optimization improves end-to-end training.
+
+To compare reference-profile reading without writing a target cache, run each
+implementation in a separate process with the same input, model gene list,
+profile count, and seed:
+
+```bash
+python -m examples.benchmark_training_performance reference --reference /path/to/reference.h5ad --gene-list-file /path/to/input_gene_list.txt --implementation baseline
+python -m examples.benchmark_training_performance reference --reference /path/to/reference.h5ad --gene-list-file /path/to/input_gene_list.txt --implementation candidate
+```
+
+The benchmark reports read and normalization time, profile count, a value
+sum, and parent-process peak memory. It does not time writing the profile
+bank or the full training workflow. File-system caching and concurrent load
+can affect results; repeat and alternate runs before comparing them.
 
 ## Staged training on main
 
