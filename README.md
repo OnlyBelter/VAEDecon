@@ -94,6 +94,14 @@ vaedecon-easy-train \
   --model-dir path/to/final_model
 ```
 
+Add `--overwrite-outputs` when you want to rerun in a location that already
+contains outputs. VAEDecon moves existing outputs to a backup before
+proceeding. For training, it starts a fresh run rather than resuming the
+previous one. In prediction-only mode, it backs up existing prediction
+results and configuration, then writes new ones. You can include this option
+on every invocation; it has nothing to back up when the output location is
+new or empty.
+
 For test-set setup and prediction details, see the
 [usage guide](docs/usage.md). For YAML fields and staged-training options, see
 the [configuration guide](docs/configuration.md).
