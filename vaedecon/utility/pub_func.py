@@ -37,18 +37,24 @@ sorted_cell_types = SORTED_CELL_TYPES
 
 hierarchical_encoding = HIERARCHICAL_ENCODING
 
+# Core markers are from Dataset S02 (Xiong et al., 2024; core_marker=1).
+# Epithelial Cells map to Cancer Cells; GZMK is an additional, non-core marker
+# for the GZMK-high CD8 T subset.
 default_core_marker_genes = {'Cancer Cells': ['KRT19', 'KRT18', 'KRT8', 'EPCAM'],
-                             'CD4 T': ['BATF', 'ICOS', 'CD4', 'IL7R', 'FOXP3', 'TIGIT'],
+                             'CD4 T': ['CD4', 'IL7R'],
                              'CD8 T': ['CD8A', 'CD8B'],
+                             'CD8 T (GZMK high)': ['GZMK'],
                              'T Cells': ['CD2', 'CD3D', 'CD3E'],
-                             'B Cells': ['BANK1', 'CD79A', 'FCRL5', 'MS4A1'],
-                             'DC': ['GZMB', 'CCR7', 'LAMP3', 'IRF7', 'IRF8'],
-                             'Endothelial Cells': ['CLDN5', 'ENG', 'PLVAP', 'VWF'],
-                             'Fibroblasts': ['COL1A1', 'COL1A2', 'COL3A1', 'MYL9'],
-                             'Macrophages': ['AIF1', 'CD14', 'CD68', 'MS4A7'],
-                             'Mast Cells': ['CPA3', 'HPGDS', 'GATA2'],
-                             'NK': ['GNLY', 'NKG7', 'KLRD1'],
-                             'Neutrophils': ['CSF3R', 'CXCR2', 'FPR1', 'SLC25A37']}
+                             'B Cells': ['CD79A', 'MS4A1', 'VPREB3', 'DERL3', 'FKBP11', 'MZB1'],
+                             'DC': ['CD1C', 'CLEC10A', 'IRF8'],
+                             'Endothelial Cells': ['CLDN5', 'PLVAP', 'VWF'],
+                             'CAFs': ['MMP2'],
+                             'Myofibroblasts': ['MYLK', 'MYL9'],
+                             'Macrophages': ['C1QA', 'C1QB', 'C1QC', 'MSR1'],
+                             'Mast Cells': ['TPSAB1'],
+                             'NK': ['NKG7'],
+                             'Neutrophils': ['CSF3R', 'FCGR3B'],
+                             'Monocytes': ['CD300E', 'FCN1']}
 
 def get_inx2cell_type(cell_type_list: list = None) -> dict:
     if cell_type_list is None:
